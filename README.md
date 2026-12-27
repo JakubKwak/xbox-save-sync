@@ -4,6 +4,8 @@ A simple tool for syncing Xenia emulator and native Xbox 360 recompile saves bet
 
 Designed to allow simple cloud saves between PC and Steam Deck.
 
+(This was originally written exclusively for Xenia games but scope creep)
+
 ## Configuration
 
 ### 1. AWS Credentials (`.env`)
@@ -28,8 +30,7 @@ Copy `config.example.json` to `config.json` on each device to configure your Xen
 - Use the **same `id`** on every device (e.g. PC and Steam Deck) while pointing `path` to that device's local save directory.
 - Paths support `~`, Windows `%VAR%` (e.g. `%APPDATA%`), and POSIX `$VAR` / `${VAR}` expansion.
 - `xenia_save_dir` is optional if you only sync custom/recompiled games (and still falls back to `SAVE_DIR` in `.env` if `config.json` is not present).
-- Games in S3 that are not configured on the current device are safely skipped.
-- Local sync metadata (`meta.json`) is stored alongside `config.json` and automatically migrated from `<xenia_save_dir>/meta.json` if present.
+- Local sync metadata (`meta.json`) is stored alongside `config.json` and automatically migrated from `<xenia_save_dir>/meta.json` if present (to support older versions).
 
 ## Building Locally
 
