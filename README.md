@@ -15,3 +15,14 @@ To build for Linux:
 $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o bin/xbox-save-sync-linux ./cmd/savesync
 ```
 Then add as non-Steam game.
+
+## Releases
+
+Pre-built Windows (`xbox-save-sync.exe`) and Linux (`xbox-save-sync-linux`) binaries are published automatically via GitHub Actions on the **Releases** page.
+
+To create a new release, push a version tag:
+```
+git tag v1.0.0
+git push origin v1.0.0
+```
+You can also trigger the **Release** workflow manually from the GitHub Actions tab.
