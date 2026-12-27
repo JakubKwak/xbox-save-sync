@@ -1,0 +1,10 @@
+{
+  "xenia_save_dir": "C:/Xenia/Emulators/Xenia Canary/content/E03000000FEC8996",
+  "games": [
+    {
+      "id": "unleashed-recomp",
+      "name": "Sonic Unleashed Recompiled",
+      "path": "%APPDATA%/UnleashedRecomp/save"
+    }
+  ]
+}
