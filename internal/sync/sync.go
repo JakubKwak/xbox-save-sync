@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"xbox-save-sync/internal/mapping"
@@ -24,17 +25,55 @@ type store interface {
 	Upload(filename string, data []byte) error
 }
 
+// GameTarget defines a single game's cloud ID, display name, and local save directory.
+type GameTarget struct {
+	ID        string
+	Name      string
+	LocalPath string
+}
+
+// Options configures a Syncer with Xenia auto-discovery and/or explicitly configured games.
+type Options struct {
+	XeniaSaveDir string
+	MetaPath     string
+	Games        []GameTarget
+}
+
 type Syncer struct {
-	store    store
-	savePath string
+	store        store
+	xeniaSaveDir string
+	metaPath     string
+	customGames  []GameTarget
 }
 
 type metadata struct {
 	Games map[string]time.Time `json:"games"`
 }
 
+// New creates a Syncer configured for Xenia-only syncing with local metadata inside savePath.
 func New(store store, savePath string) *Syncer {
-	return &Syncer{store: store, savePath: savePath}
+	return NewWithOptions(store, Options{
+		XeniaSaveDir: savePath,
+		MetaPath:     filepath.Join(savePath, metaFileName),
+	})
+}
+
+// NewWithOptions creates a Syncer supporting both Xenia auto-discovery and custom game directories.
+func NewWithOptions(store store, opts Options) *Syncer {
+	metaPath := opts.MetaPath
+	if metaPath == "" {
+		if opts.XeniaSaveDir != "" {
+			metaPath = filepath.Join(opts.XeniaSaveDir, metaFileName)
+		} else {
+			metaPath = metaFileName
+		}
+	}
+	return &Syncer{
+		store:        store,
+		xeniaSaveDir: opts.XeniaSaveDir,
+		metaPath:     metaPath,
+		customGames:  opts.Games,
+	}
 }
 
 func isGameDir(name string) bool {
@@ -56,25 +95,29 @@ func isGameDir(name string) bool {
 	return true
 }
 
-func (s *Syncer) cleanStaleArtifacts() {
-	entries, err := os.ReadDir(s.savePath)
+func (s *Syncer) cleanStaleXeniaArtifacts() {
+	if s.xeniaSaveDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(s.xeniaSaveDir)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.Contains(name, "-tmp-") || strings.HasSuffix(name, ".bak") {
-			_ = os.RemoveAll(filepath.Join(s.savePath, name))
+			_ = os.RemoveAll(filepath.Join(s.xeniaSaveDir, name))
 		}
 	}
 }
 
 func (s *Syncer) Sync() error {
-	if err := os.MkdirAll(s.savePath, 0755); err != nil {
-		return fmt.Errorf("ensuring save directory: %w", err)
+	if s.xeniaSaveDir != "" {
+		if err := os.MkdirAll(s.xeniaSaveDir, 0755); err != nil {
+			return fmt.Errorf("ensuring Xenia save directory: %w", err)
+		}
+		s.cleanStaleXeniaArtifacts()
 	}
-
-	s.cleanStaleArtifacts()
 
 	metaLocal, err := s.readMetaLocal()
 	if err != nil {
@@ -86,10 +129,100 @@ func (s *Syncer) Sync() error {
 		return err
 	}
 
-	// Read local folders - if any game does not exist in the local meta.json add it
-	entries, err := os.ReadDir(s.savePath)
+	targets, err := s.resolveTargets(metaCloud)
 	if err != nil {
 		return err
+	}
+
+	// Log any cloud games that are not configured on this device
+	var skipped []string
+	for id := range metaCloud.Games {
+		if _, ok := targets[id]; !ok {
+			skipped = append(skipped, id)
+		}
+	}
+	sort.Strings(skipped)
+	for _, id := range skipped {
+		fmt.Printf("Skipping %s (not configured on this device).\n", id)
+	}
+
+	// Sort target IDs for deterministic sync order
+	targetIDs := make([]string, 0, len(targets))
+	for id := range targets {
+		targetIDs = append(targetIDs, id)
+	}
+	sort.Strings(targetIDs)
+
+	var errs []string
+	for _, id := range targetIDs {
+		target := targets[id]
+
+		var cloudVer *time.Time
+		if ver, ok := metaCloud.Games[id]; ok && !ver.IsZero() {
+			v := ver
+			cloudVer = &v
+		}
+
+		var localVer *time.Time
+		if ver, ok := metaLocal.Games[id]; ok && !ver.IsZero() {
+			v := ver
+			localVer = &v
+		}
+
+		newVer, err := s.syncTarget(target, cloudVer, localVer)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %s", target.ID, err.Error()))
+			fmt.Printf("Error syncing %s: %s\n", target.displayName(), err)
+			continue
+		}
+
+		if newVer != nil {
+			metaCloud.Games[id] = *newVer
+			metaLocal.Games[id] = *newVer
+
+			if err := s.writeMetaCloud(metaCloud); err != nil {
+				return fmt.Errorf("saving cloud metadata: %w", err)
+			}
+			if err := s.writeMetaLocal(metaLocal); err != nil {
+				return fmt.Errorf("saving local metadata: %w", err)
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("failed syncing games: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func (s *Syncer) resolveTargets(metaCloud metadata) (map[string]GameTarget, error) {
+	targets := make(map[string]GameTarget)
+
+	// 1. Explicitly configured custom/recompiled games take precedence
+	for _, g := range s.customGames {
+		name := g.Name
+		if name == "" {
+			if isGameDir(g.ID) {
+				name = mapping.Title(g.ID)
+			} else {
+				name = g.ID
+			}
+		}
+		targets[g.ID] = GameTarget{
+			ID:        g.ID,
+			Name:      name,
+			LocalPath: filepath.Clean(g.LocalPath),
+		}
+	}
+
+	if s.xeniaSaveDir == "" {
+		return targets, nil
+	}
+
+	// 2. Auto-discover local Xenia game directories
+	entries, err := os.ReadDir(s.xeniaSaveDir)
+	if err != nil {
+		return nil, err
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -99,102 +232,44 @@ func (s *Syncer) Sync() error {
 		if !isGameDir(game) {
 			continue
 		}
-		if _, ok := metaLocal.Games[game]; !ok {
-			metaLocal.Games[game] = time.Time{}
+		if _, exists := targets[game]; !exists {
+			targets[game] = GameTarget{
+				ID:        game,
+				Name:      mapping.Title(game),
+				LocalPath: filepath.Join(s.xeniaSaveDir, game),
+			}
 		}
 	}
 
-	existingErr := s.syncExisting(&metaCloud, &metaLocal)
-	newErr := s.syncNew(&metaCloud, &metaLocal)
-
-	if existingErr != nil {
-		return existingErr
-	}
-	return newErr
-}
-
-func (s *Syncer) syncExisting(metaCloud, metaLocal *metadata) error {
-	var errs []string
-	for game, cloudVer := range metaCloud.Games {
+	// 3. Auto-discover cloud Xenia games (8-char hex title IDs)
+	for game := range metaCloud.Games {
 		if !isGameDir(game) {
 			continue
 		}
-
-		var localVer *time.Time
-		if ver, ok := metaLocal.Games[game]; ok && !ver.IsZero() {
-			localVer = &ver
-		}
-		newVer, err := s.syncGame(game, &cloudVer, localVer)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", game, err.Error()))
-			fmt.Printf("Error syncing %s: %s\n", mapping.Title(game), err)
-			continue
-		}
-
-		if newVer != nil {
-			metaCloud.Games[game] = *newVer
-			metaLocal.Games[game] = *newVer
-
-			if err := s.writeMetaCloud(*metaCloud); err != nil {
-				return fmt.Errorf("saving cloud metadata: %w", err)
-			}
-			if err := s.writeMetaLocal(*metaLocal); err != nil {
-				return fmt.Errorf("saving local metadata: %w", err)
+		if _, exists := targets[game]; !exists {
+			targets[game] = GameTarget{
+				ID:        game,
+				Name:      mapping.Title(game),
+				LocalPath: filepath.Join(s.xeniaSaveDir, game),
 			}
 		}
 	}
 
-	if len(errs) > 0 {
-		return fmt.Errorf("failed syncing games: %s", strings.Join(errs, "; "))
-	}
-	return nil
+	return targets, nil
 }
 
-func (s *Syncer) syncNew(metaCloud, metaLocal *metadata) error {
-	var errs []string
-	for game, localVer := range metaLocal.Games {
-		if !isGameDir(game) {
-			continue
-		}
-		if _, ok := metaCloud.Games[game]; ok {
-			continue // If already exists in cloud saves, skip it
-		}
-		var lVer *time.Time
-		if !localVer.IsZero() {
-			lVer = &localVer
-		}
-		newVer, err := s.syncGame(game, nil, lVer)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", game, err.Error()))
-			fmt.Printf("Error syncing %s: %s\n", mapping.Title(game), err)
-			continue
-		}
-
-		if newVer != nil {
-			metaCloud.Games[game] = *newVer
-			metaLocal.Games[game] = *newVer
-
-			if err := s.writeMetaCloud(*metaCloud); err != nil {
-				return fmt.Errorf("saving cloud metadata: %w", err)
-			}
-			if err := s.writeMetaLocal(*metaLocal); err != nil {
-				return fmt.Errorf("saving local metadata: %w", err)
-			}
-		}
+func (t GameTarget) displayName() string {
+	if t.Name != "" {
+		return t.Name
 	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("failed syncing games: %s", strings.Join(errs, "; "))
-	}
-	return nil
+	return t.ID
 }
 
-func (s *Syncer) syncGame(game string, cloudVer *time.Time, localVer *time.Time) (*time.Time, error) {
-	title := mapping.Title(game)
+func (s *Syncer) syncTarget(target GameTarget, cloudVer *time.Time, localVer *time.Time) (*time.Time, error) {
+	title := target.displayName()
 	fmt.Println("Syncing game " + title)
 
-	saveDir := filepath.Join(s.savePath, game)
-	latestLocalWrite, err := getLatestModTime(saveDir)
+	latestLocalWrite, err := getLatestModTime(target.LocalPath)
 	hasLocalFiles := err == nil && !latestLocalWrite.IsZero()
 	hasCloud := cloudVer != nil && !cloudVer.IsZero()
 	hasLocalVer := localVer != nil && !localVer.IsZero()
@@ -203,9 +278,9 @@ func (s *Syncer) syncGame(game string, cloudVer *time.Time, localVer *time.Time)
 	if hasCloud && (!hasLocalFiles || !hasLocalVer) {
 		if hasLocalFiles {
 			// Both exist, but this device hasn't synced with cloud before. Prompt conflict resolution.
-			return s.promptResolveConflict(game, title, latestLocalWrite, *cloudVer)
+			return s.promptResolveConflict(target, latestLocalWrite, *cloudVer)
 		}
-		if err := s.downloadGame(game, cloudVer); err != nil {
+		if err := s.downloadGame(target, cloudVer); err != nil {
 			return nil, err
 		}
 		return cloudVer, nil
@@ -213,7 +288,7 @@ func (s *Syncer) syncGame(game string, cloudVer *time.Time, localVer *time.Time)
 
 	// Case 2: Game exists only locally (new game, no cloud save yet)
 	if !hasCloud && hasLocalFiles {
-		if err := s.uploadGame(game); err != nil {
+		if err := s.uploadGame(target); err != nil {
 			return nil, err
 		}
 		ver := time.Now().UTC()
@@ -222,6 +297,7 @@ func (s *Syncer) syncGame(game string, cloudVer *time.Time, localVer *time.Time)
 
 	// Case 3: Neither cloud nor local has save files
 	if !hasCloud && !hasLocalFiles {
+		fmt.Println("No save files found for " + title + ". Skipping.")
 		return nil, nil
 	}
 
@@ -235,7 +311,7 @@ func (s *Syncer) syncGame(game string, cloudVer *time.Time, localVer *time.Time)
 	}
 
 	if localModified && !cloudChanged {
-		if err := s.uploadGame(game); err != nil {
+		if err := s.uploadGame(target); err != nil {
 			return nil, err
 		}
 		ver := time.Now().UTC()
@@ -243,19 +319,19 @@ func (s *Syncer) syncGame(game string, cloudVer *time.Time, localVer *time.Time)
 	}
 
 	if !localModified && cloudChanged {
-		if err := s.downloadGame(game, cloudVer); err != nil {
+		if err := s.downloadGame(target, cloudVer); err != nil {
 			return nil, err
 		}
 		return cloudVer, nil
 	}
 
 	// True conflict: both modified since last sync
-	return s.promptResolveConflict(game, title, latestLocalWrite, *cloudVer)
+	return s.promptResolveConflict(target, latestLocalWrite, *cloudVer)
 }
 
-func (s *Syncer) promptResolveConflict(game, title string, localTime, cloudTime time.Time) (*time.Time, error) {
+func (s *Syncer) promptResolveConflict(target GameTarget, localTime, cloudTime time.Time) (*time.Time, error) {
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Printf("\nConflict detected for %s:\n", title)
+	fmt.Printf("\nConflict detected for %s:\n", target.displayName())
 	fmt.Printf("  Local save modified: %s\n", localTime.Local().Format(time.RFC1123))
 	fmt.Printf("  Cloud save uploaded: %s\n", cloudTime.Local().Format(time.RFC1123))
 	fmt.Println("  Download (Y/D) - Upload (X/U) - Cancel (B/C)")
@@ -273,12 +349,12 @@ func (s *Syncer) promptResolveConflict(game, title string, localTime, cloudTime 
 		character := text[0]
 		switch character {
 		case 'Y', 'D':
-			if err := s.downloadGame(game, &cloudTime); err != nil {
+			if err := s.downloadGame(target, &cloudTime); err != nil {
 				return nil, err
 			}
 			return &cloudTime, nil
 		case 'X', 'U':
-			if err := s.uploadGame(game); err != nil {
+			if err := s.uploadGame(target); err != nil {
 				return nil, err
 			}
 			ver := time.Now().UTC()
@@ -292,17 +368,15 @@ func (s *Syncer) promptResolveConflict(game, title string, localTime, cloudTime 
 	}
 }
 
-func (s *Syncer) uploadGame(game string) error {
+func (s *Syncer) uploadGame(target GameTarget) error {
 	fmt.Println("Uploading...")
 
-	saveDir := filepath.Join(s.savePath, game)
-
-	data, err := zipDir(saveDir)
+	data, err := zipDir(target.LocalPath)
 	if err != nil {
 		return fmt.Errorf("cannot zip save: %w", err)
 	}
 
-	if err := s.store.Upload(game+".zip", data); err != nil {
+	if err := s.store.Upload(target.ID+".zip", data); err != nil {
 		return fmt.Errorf("cannot upload save: %w", err)
 	}
 
@@ -310,28 +384,35 @@ func (s *Syncer) uploadGame(game string) error {
 	return nil
 }
 
-func (s *Syncer) downloadGame(game string, cloudVer *time.Time) error {
+func (s *Syncer) downloadGame(target GameTarget, cloudVer *time.Time) error {
 	fmt.Println("Downloading...")
 
-	zipData, err := s.store.Download(game + ".zip")
+	zipData, err := s.store.Download(target.ID + ".zip")
 	if err != nil {
 		return fmt.Errorf("cannot download save: %w", err)
 	}
 
-	targetDir := filepath.Join(s.savePath, game)
+	targetDir := filepath.Clean(target.LocalPath)
+	parentDir := filepath.Dir(targetDir)
+	baseName := filepath.Base(targetDir)
+
+	// Ensure parent directory exists (handles freshly installed recompiles)
+	if err := os.MkdirAll(parentDir, 0755); err != nil {
+		return fmt.Errorf("cannot create parent directory: %w", err)
+	}
 
 	// Clean up any stale temp directories matching this game
-	tmpPrefix := game + "-tmp-"
-	if entries, err := os.ReadDir(s.savePath); err == nil {
+	tmpPrefix := baseName + "-tmp-"
+	if entries, err := os.ReadDir(parentDir); err == nil {
 		for _, entry := range entries {
 			if strings.HasPrefix(entry.Name(), tmpPrefix) {
-				_ = os.RemoveAll(filepath.Join(s.savePath, entry.Name()))
+				_ = os.RemoveAll(filepath.Join(parentDir, entry.Name()))
 			}
 		}
 	}
 
-	// We extract to a temporary folder first to avoid corrupting local saves if sync breaks midway
-	tmpDir, err := os.MkdirTemp(s.savePath, tmpPrefix)
+	// Extract to a temporary folder on the same filesystem to avoid corrupting local saves if sync breaks midway
+	tmpDir, err := os.MkdirTemp(parentDir, tmpPrefix)
 	if err != nil {
 		return fmt.Errorf("cannot make temp dir: %w", err)
 	}
@@ -380,14 +461,10 @@ func clampModTime(dirPath string, maxTime time.Time) error {
 	})
 }
 
-func (s *Syncer) readMetaLocal() (metadata, error) {
+func readMetaFile(path string) (metadata, error) {
 	meta := metadata{Games: make(map[string]time.Time)}
-	data, err := os.ReadFile(filepath.Join(s.savePath, metaFileName))
+	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			fmt.Println("Could not find local metadata file, creating new one")
-			return meta, nil
-		}
 		return meta, err
 	}
 
@@ -403,6 +480,37 @@ func (s *Syncer) readMetaLocal() (metadata, error) {
 	}
 
 	return meta, nil
+}
+
+func (s *Syncer) readMetaLocal() (metadata, error) {
+	meta, err := readMetaFile(s.metaPath)
+	if err == nil {
+		return meta, nil
+	}
+	if !os.IsNotExist(err) {
+		return meta, err
+	}
+
+	// If local meta.json isn't found alongside config.json, attempt to migrate from the legacy Xenia directory
+	if s.xeniaSaveDir != "" {
+		legacyPath := filepath.Join(s.xeniaSaveDir, metaFileName)
+		if filepath.Clean(legacyPath) != filepath.Clean(s.metaPath) {
+			legacyMeta, legacyErr := readMetaFile(legacyPath)
+			if legacyErr == nil {
+				fmt.Printf("Migrating local metadata from %s to %s\n", legacyPath, s.metaPath)
+				if writeErr := s.writeMetaLocal(legacyMeta); writeErr != nil {
+					return legacyMeta, fmt.Errorf("writing migrated metadata to %s: %w", s.metaPath, writeErr)
+				}
+				return legacyMeta, nil
+			}
+			if !os.IsNotExist(legacyErr) {
+				return meta, legacyErr
+			}
+		}
+	}
+
+	fmt.Println("Could not find local metadata file, creating new one")
+	return metadata{Games: make(map[string]time.Time)}, nil
 }
 
 func (s *Syncer) readMetaCloud() (metadata, error) {
@@ -448,12 +556,15 @@ func (s *Syncer) writeMetaLocal(meta metadata) error {
 		return err
 	}
 
-	targetPath := filepath.Join(s.savePath, metaFileName)
-	tmpPath := targetPath + ".tmp"
+	if err := os.MkdirAll(filepath.Dir(s.metaPath), 0755); err != nil {
+		return err
+	}
+
+	tmpPath := s.metaPath + ".tmp"
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, targetPath)
+	return os.Rename(tmpPath, s.metaPath)
 }
 
 func getLatestModTime(dirPath string) (time.Time, error) {

@@ -24,8 +24,10 @@ profile.cov
 go.work
 go.work.sum
 
-# env file
+# Local config, secrets, and sync state
 .env
+config.json
+meta.json
 
 # Editor/IDE
 # .idea/
